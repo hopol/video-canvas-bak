@@ -3,28 +3,45 @@ import { ReactFlowProvider } from "@xyflow/react";
 import { Bot, History, ListChecks, Settings2 } from "lucide-react";
 
 import { MOD } from "@/components/canvas-editor/keys";
+import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useAdminPageContext } from "@/hooks/use-admin-page-context";
-import { useAgentController, useAgentModels } from "@/hooks/use-agent-controller";
+import { useAgentController } from "@/hooks/use-agent-controller";
 import { AgentPanel } from "@/pages/canvas/agent/agent-panel";
 import type { AgentEmptyCopy } from "@/pages/canvas/agent/agent-empty";
 import { useAdminStore } from "@/store/admin";
 import { ASSISTANT_NAME } from "@/constants/agent";
 import { ADMIN_SESSION_SCOPE } from "@/store/agent";
 
+import { useAdminOnboarding } from "../onboarding/context";
+
 const NO_NODES: never[] = [];
 
-/** 后台助手没有画布：附件、@ 节点、插入模型、技能都不要 */
-const FEATURES = { attachments: false, mentions: false, models: false, skills: false };
+/** 后台助手共用图片附件托盘，关闭画布专属的插入工具。 */
+const FEATURES = { attachments: "images", mentions: false, models: false, skills: false } as const;
 
-/** 空会话文案：只有标题和起步建议（点了只填进输入框），不放说明文字和键位提示 */
+/** 后台快捷入口只预填与管理任务相关的提示词。 */
 const EMPTY_COPY: AgentEmptyCopy = {
-  title: "让助手帮你调整后台配置",
-  subtitle: null,
+  title: "小镜助手",
   starters: [
-    { icon: Settings2, text: "查看当前页面的配置和状态" },
-    { icon: History, text: "查询最近失败的任务和运行记录" },
-    { icon: ListChecks, text: "查看最近的操作审计" },
+    {
+      icon: Settings2,
+      label: "查看当前配置",
+      description: "读取当前页面的配置和状态",
+      text: "查看当前页面的配置和状态",
+    },
+    {
+      icon: History,
+      label: "排查失败任务",
+      description: "查看最近失败的任务和运行记录",
+      text: "查询最近失败的任务和运行记录",
+    },
+    {
+      icon: ListChecks,
+      label: "查看操作审计",
+      description: "追踪近期的后台变更",
+      text: "查看最近的操作审计",
+    },
   ],
   hint: null,
 };
@@ -40,11 +57,11 @@ export function AdminCanvasScope({ children }: { children: ReactNode }) {
 
 /**
  * 后台助手面板：复用画布 Agent 的面板（AgentPanel 的 embedded 形态）和控制器（mode: "admin"）。
- * 第一次展开抽屉时才挂载，所以没打开过助手的管理员不会多发任何请求。
+ * 模型清单由后台外壳与新手导航共用，会话面板在首次打开时挂载。
  * 页面上下文（当前页面、选中的渠道 / 模型 / 插件）作为输入框里的引用 chip，发送时带上。
  */
 export function AdminAssistantPanel() {
-  const models = useAgentModels();
+  const { models, availability, refreshModels, start } = useAdminOnboarding();
   const page = useAdminPageContext();
   const setOpen = useAdminStore((s) => s.setAssistantOpen);
   const ctl = useAgentController({
@@ -53,7 +70,19 @@ export function AdminAssistantPanel() {
     mode: "admin",
     pageContext: page.context,
   });
-  if (models === null) {
+  if (availability === "error" && !models?.length) {
+    return (
+      <div className="grid justify-items-center gap-3 p-6 text-center">
+        <p role="status" className="text-sm">
+          暂时无法检查 Agent 模型
+        </p>
+        <Button variant="outline" onClick={() => refreshModels(true)}>
+          重试
+        </Button>
+      </div>
+    );
+  }
+  if (models === null || (!models.length && availability === "loading")) {
     return (
       <div className="grid gap-3 p-4" aria-busy>
         <Skeleton className="h-6 w-32 motion-reduce:animate-none" />
@@ -68,7 +97,9 @@ export function AdminAssistantPanel() {
           <Bot className="size-5" />
         </span>
         <div className="text-sm font-medium">暂时没有可用的 Agent 模型</div>
-        <p className="text-muted-foreground text-xs">请先在模型渠道发布 Agent 模型</p>
+        <Button variant="outline" onClick={(event) => start(event.currentTarget)}>
+          配置 Agent
+        </Button>
       </div>
     );
   }
@@ -76,6 +107,7 @@ export function AdminAssistantPanel() {
     <AdminCanvasScope>
       <AgentPanel
         variant="embedded"
+        branded
         label={ASSISTANT_NAME}
         ctl={ctl}
         models={models}

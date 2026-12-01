@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Position, addEdge, useNodeConnections, useNodesData, useReactFlow } from "@xyflow/react";
+import { toast } from "sonner";
 
 import type { GenerationOp, ModelInfo } from "@/api/model/type";
 import type { NodeCardHandle } from "@/components/canvas";
@@ -17,11 +18,14 @@ import type { CanvasEdge, CanvasNode, CanvasNodeData, ParamAsset } from "@/types
 import { isGenerating } from "@/utils/canvas/outputs";
 import { mentionableNodes, opForLink, unlinkSource } from "@/utils/canvas/link-rule";
 import { withoutOutpaintSource } from "@/utils/canvas/outpaint-node";
+import { paramAspect, sharedParamAspect } from "@/utils/canvas/node-frame";
+import { useCanvasReadOnly } from "@/utils/canvas/read-only";
 import { withoutProvenanceSources } from "@/utils/canvas/provenance-links";
 import { removePromptRef } from "@/utils/canvas/prompt-tokens";
 import { referencedText } from "@/utils/canvas/text-body";
 import { characterDisplayName, characterRefsOfNode } from "@/utils/characters/node-character";
 import {
+  OP_LABEL,
   REF_KEYS,
   PORTS_OF_KIND,
   buildTaskInput,
@@ -40,7 +44,9 @@ import {
   type IncomingLink,
   type RefKey,
 } from "@/utils/tasks/capabilities";
+import { segmentVideoPreview } from "@/utils/drama/segment-video";
 import { deriveVideoNodeView } from "@/utils/tasks/node-view";
+import { cancelableCanvasNodeTaskIds } from "@/utils/tasks/status";
 import { fanoutCount, quote } from "@/utils/pricing/quote";
 
 /** 节点的连接点：左进右出各一个 */
@@ -78,6 +84,7 @@ export function useTaskNode(
 ) {
   const { updateNodeData, setEdges, getNodes, getEdges } = useReactFlow<CanvasNode, CanvasEdge>();
   const history = useCanvasHistoryContext();
+  const readOnly = useCanvasReadOnly();
   const remote = useRemoteModels(REMOTE_KIND_OF_NODE[nodeKind]);
   const availableCredits = useCreditsStore((state) => state.credits?.available ?? null);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -92,6 +99,19 @@ export function useTaskNode(
 
   // ---- 参数、生成方式与上游连线 ----
   const params = useMemo(() => readParams(data), [data]);
+  const resolvedAspect = paramAspect(caps, params);
+  const aspect = modelsStatus === "ready" ? resolvedAspect : sharedParamAspect(data);
+  const frameAspect =
+    resolvedAspect === sharedParamAspect({ params: data.params }) ? undefined : resolvedAspect;
+  useEffect(() => {
+    if (
+      !readOnly &&
+      nodeKind !== "audio" &&
+      modelsStatus === "ready" &&
+      frameAspect !== data.frameAspect
+    )
+      updateNodeData(id, { frameAspect });
+  }, [data.frameAspect, frameAspect, id, modelsStatus, nodeKind, readOnly, updateNodeData]);
   const allConnections = useNodeConnections({ id, handleType: "target" });
   // 扩图出来的节点：来自原图的那条线只表示来源，参考图只有合成图（设计稿 6.17）
   const candidateConnections = useMemo(
@@ -200,6 +220,7 @@ export function useTaskNode(
       const nextOp = sourceNode && self && opForLink(sourceNode.data, self.data);
       if (nextOp) {
         updateNodeData(id, (node) => ({ params: { ...node.data.params, op: nextOp } }));
+        if (nodeKind === "video") toast(`已切换为${OP_LABEL[nextOp]}`);
       }
       setEdges((edges) =>
         addEdge(
@@ -214,7 +235,7 @@ export function useTaskNode(
         ),
       );
     },
-    [getEdges, getNodes, history, id, setEdges, updateNodeData],
+    [getEdges, getNodes, history, id, nodeKind, setEdges, updateNodeData],
   );
 
   /**
@@ -324,29 +345,46 @@ export function useTaskNode(
   const handles = SINGLE_HANDLES;
 
   // ---- 展示状态 ----
-  const running = data.status === "running";
+  const preview = segmentVideoPreview(id, data);
+  const running = preview.status === "running";
+
+  const canvasId = generation.canvasId;
+  const hasOwnCandidates = useTasksStore(
+    (state) =>
+      running &&
+      !!generation.collaboration &&
+      !!canvasId &&
+      cancelableCanvasNodeTaskIds(
+        Object.values(state.tasks),
+        canvasId,
+        id,
+        REMOTE_KIND_OF_NODE[nodeKind],
+      ).length > 0,
+  );
   /** 还有任务在跑：占位中，或第一张已出、同一批的其余任务还没结清（此时不能再次生成） */
   const generating = isGenerating(data);
-  const task = useTask(data.taskId);
+  const task = useTask(preview.taskId);
   const now = useNow(running);
-  const view = deriveVideoNodeView(data, task, now);
+  const view = deriveVideoNodeView(preview, task, now);
 
   // ---- 能不能生成，不能的话为什么 ----
   const promptBinding = bindings.prompt;
   const firstError = Object.values(built.errors)[0];
-  const blockedReason: string | null = generating
-    ? "生成中"
-    : generation.submitting
-      ? "正在提交"
-      : modelsStatus === "idle" || modelsStatus === "loading"
-        ? "正在加载模型清单"
-        : modelsStatus === "error"
-          ? "模型清单加载失败，请稍后重试"
-          : offline
-            ? "该模型已下线，请换一个模型"
-            : !model
-              ? "暂无可用模型"
-              : (firstError ?? null);
+  const blockedReason: string | null =
+    generation.generationBlocked ??
+    (generating
+      ? "生成中"
+      : generation.submitting
+        ? "正在提交"
+        : modelsStatus === "idle" || modelsStatus === "loading"
+          ? "正在加载模型清单"
+          : modelsStatus === "error"
+            ? "模型清单加载失败，请稍后重试"
+            : offline
+              ? "该模型已下线，请换一个模型"
+              : !model
+                ? "暂无可用模型"
+                : (firstError ?? null));
 
   /**
    * 提交失败就地提示在提示词面板里，全局错误 toast 由请求层统一弹出。
@@ -383,8 +421,8 @@ export function useTaskNode(
       : data.taskId
         ? [data.taskId]
         : [];
-    if (ids.length) void generation.cancel(ids);
-  }, [data.pendingTaskIds, data.taskId, generation]);
+    if (ids.length || hasOwnCandidates) void generation.cancel(ids);
+  }, [data.pendingTaskIds, data.taskId, generation, hasOwnCandidates]);
 
   // ---- 编辑 ----
   const setPrompt = useCallback(
@@ -554,6 +592,7 @@ export function useTaskNode(
     unlink,
     // 参数
     caps,
+    paramFrameAspect: aspect,
     op,
     /** 生成方式由有没有图片引用决定，面板不再让用户选 */
     autoOp,
@@ -583,7 +622,7 @@ export function useTaskNode(
     running,
     generating,
     view,
-    cancel,
+    cancel: !readOnly && (!generation.collaboration || hasOwnCandidates) ? cancel : undefined,
     cancelling: generation.cancelling,
   };
 }

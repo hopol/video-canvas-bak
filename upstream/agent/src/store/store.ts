@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { normalizeEpoch } from "../collaboration-epoch.ts";
 import { SNOWFLAKE_EPOCH_MS, createSnowflake, parseDecimal, type Snowflake } from "../ids.ts";
 import { DuplicateError, NotFoundError, StateConflictError } from "./errors.ts";
 import { MIGRATIONS, migrate } from "./migrations.ts";
@@ -63,6 +64,7 @@ function runOf(r: Row): Run {
     status: String(r.status),
     mode: String(r.mode),
     budgetCredits: num(r.budget_credits),
+    collaborationEpoch: r.collaboration_epoch ? normalizeEpoch(String(r.collaboration_epoch)) : 0,
     spentCredits: num(r.spent_credits),
     contextTokens: num(r.context_tokens),
     steps: num(r.steps),
@@ -131,7 +133,7 @@ function translate(e: unknown, missing: string): never {
   if (err && typeof err.errcode === "number" && (err.errcode & 0xff) === 19) {
     const msg = err.message ?? "";
     if (/FOREIGN KEY/i.test(msg)) throw new NotFoundError(missing);
-    if (/UNIQUE|PRIMARY KEY/i.test(msg)) throw new DuplicateError();
+    if (/canvas delivery busy|UNIQUE|PRIMARY KEY/i.test(msg)) throw new DuplicateError();
   }
   throw e;
 }
@@ -455,6 +457,27 @@ export class AgentStore {
     return rows.reverse().map(eventOf);
   }
 
+  canvasDelivery(canvasId: string, nonce: string, acquire: boolean): boolean {
+    return this.#tx(() => {
+      if (!acquire)
+        return (
+          this.#run(
+            "DELETE FROM canvas_delivery_leases WHERE canvas_id=? AND nonce=?",
+            dec(canvasId),
+            nonce,
+          ) === 1
+        );
+      if (this.activeRun(canvasId)) return false;
+      return (
+        this.#run(
+          "INSERT INTO canvas_delivery_leases VALUES(?,?,unixepoch()+360) ON CONFLICT(canvas_id) DO UPDATE SET nonce=excluded.nonce, expires=excluded.expires WHERE expires<=unixepoch()",
+          dec(canvasId),
+          nonce,
+        ) === 1
+      );
+    });
+  }
+
   // ---- 运行 ----
 
   /** 创建运行。同一画布上已经有活跃运行抛 DuplicateError（部分唯一索引保证，并发不会漏判）；会话不存在抛 NotFoundError */
@@ -463,8 +486,8 @@ export class AgentStore {
     try {
       const row = this.#get(
         `INSERT INTO agent_runs (id, session_id, canvas_id, user_id, status, mode, budget_credits, max_steps, prompt_version,
-           tools_hash, build_sha, harness_key, lease_until, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+           tools_hash, build_sha, harness_key, lease_until, created_at, updated_at, collaboration_epoch)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
         this.#newId(),
         dec(in_.sessionId),
         dec(in_.canvasId),
@@ -480,6 +503,7 @@ export class AgentStore {
         in_.leaseUntil ?? 0,
         t,
         t,
+        in_.collaborationEpoch ? BigInt(normalizeEpoch(in_.collaborationEpoch)) : 0n,
       );
       return runOf(row!);
     } catch (e) {
@@ -550,6 +574,15 @@ export class AgentStore {
       dec(userId),
     );
     return row ? runOf(row) : undefined;
+  }
+
+  hasActiveSessionRun(sessionId: string): boolean {
+    return Boolean(
+      this.#get(
+        "SELECT 1 FROM agent_runs WHERE session_id = ? AND status IN ('queued','running','waiting_approval','waiting_input')",
+        dec(sessionId),
+      ),
+    );
   }
 
   /**

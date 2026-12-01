@@ -150,7 +150,7 @@ meta: {
 
 | 钩子                                   | 入参                                          | 返回                                                                                               |
 | -------------------------------------- | --------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| `buildPrepareRequests(ctx)`            | ctx                                           | 请求描述数组（≤8 个）；可选                                                                        |
+| `buildPrepareRequests(ctx)`            | ctx                                           | 请求描述数组（≤16 个，超出按插件级失败）；可选                                                      |
 | `parsePrepareResponses(ctx, resps)`    | ctx，响应对象数组                             | `prepared`（任意 JSON）；放进 `ctx.prepared` 给提交用，并持久化                                    |
 | `buildSubmitRequest(ctx)`              | ctx                                           | 请求描述                                                                                           |
 | `parseSubmitResponse(ctx, resp)`       | ctx，响应                                     | `{ providerTaskId?, state?, immediate? }`                                                          |
@@ -203,6 +203,12 @@ meta: {
 
 宿主校验（不合规就按 `terminal` 失败并告警，且算插件级失败）：`status` 是四个值之一；`succeeded` 必须有非空 `outputs`；`url` 产物必须是 http/https（主机不限，内网地址在下载时拦截）；`text` 产物的 `text` 是字符串且 ≤256KB；`media_type` 缺省取模型 kind（text 模型的产物必须是 `text` 类型、其余模型的产物不能是 `text`）；`failed` 必须有 `error`，`error.class` 合法；`progress` 夹到 0–100；`state` ≤64KB。
 
+### 人声分离
+
+音频模型通过 `capabilities.audio_operation: "vocal_separation"` 声明此能力。配置 `refs.audio.on: true`、`max: 1` 和文件大小上限，关闭图像与视频参考，禁用任务数量拆分。调用方提交 `input.audios: ["素材ID"]`，无需提示词。可传 `input.audio_operation: "vocal_separation"` 要求服务端验证模型能力。宿主向插件传入该操作和唯一文件引用 `input:audios.0`。
+
+成功结果必须包含两个不同的音频产物。`outputs` 中各有一个 `stem: "vocals"` 和 `stem: "accompaniment"`，顺序不限。每项可用带独立 URL 的 `type: "url"` 或指向各自宿主素材的 `type: "asset"`。配对、媒体类型或产物身份无效时，任务失败并走原生成任务退款流程。音轨标签保留到任务结果和画布历史中。
+
 **导入草稿的参数预填建议（`paramHints`，可选）**：模型能力由运营在后台配置，插件不声明；但导入时插件可以告诉平台“这个模型的某个生成参数建议配成什么”，平台在导入那一刻按种类套默认能力模板后，用它覆盖**模板里同名参数**的取值设置。之后运营可以随意修改，后端校验与下单都不读它。
 
 ```jsonc
@@ -243,8 +249,8 @@ meta: {
 | runner 连不上                                         | `retryable`，错误码 `plugin_runner_unavailable`；任务保持 pending 直到恢复（不消耗重试次数）                                                                                                                                     |
 | 调用进行中 runner 崩溃                                | `retryable`，错误码 `plugin_runner_crashed`；任务重试一次，再次崩溃就失败退积分                                                                                                                                                  |
 | 上游非 2xx                                            | 先 `classifyError`；没实现或返回 null 则用默认规则：响应文本（小写）含 `balance` / `insufficient` / `quota` / `credit` / `余额` / `额度` → `provider_balance`；429 与 5xx → `retryable`；404 / 410 → `terminal`；其余 `terminal` |
-| 网络错误 / 连不上上游                                 | `retryable`                                                                                                                                                                                                                      |
-| 提交请求已发出但没收到完整响应（读超时等）            | `submit_unknown`（失败并退积分，告警人工核对）                                                                                                                                                                                   |
+| 网络错误 / 连不上上游（提交请求还没发出去，或准备、查询、取消阶段） | `retryable`（提交阶段只在请求确定没发出去时重试：拨号、DNS 失败、内网拦截） |
+| 提交请求已完整发给上游后出错（读超时、连接中断、响应没读完、同步二进制结果没存下） | `submit_unknown`（失败并退积分，告警人工核对；不自动重提，避免上游重复建任务、重复计费） |
 | 请求被 SSRF 防护拒绝                                  | `terminal`，错误码 `ssrf_blocked`                                                                                                                                                                                                |
 | 渠道 Key 未设置                                       | `terminal`，错误码 `secret_unavailable`                                                                                                                                                                                          |
 

@@ -18,6 +18,7 @@ import (
 	"video-canvas/internal/cache"
 	"video-canvas/internal/canvasdoc"
 	"video-canvas/internal/config"
+	"video-canvas/internal/drama"
 	"video-canvas/internal/handler"
 	agenthandler "video-canvas/internal/handler/agent"
 	"video-canvas/internal/llmgateway"
@@ -52,17 +53,19 @@ type App struct {
 	rdb    *redis.Client
 	server *http.Server
 
-	hub        *ws.Hub                   // WebSocket 连接管理，退出时需要显式关闭（Shutdown 不会等已劫持的连接）
-	taskQueue  *queue.Runtime            // 生成任务队列（River）：本实例是否执行任务由 ai.worker.enabled 决定，但入队和后台操作总是可用
-	queueConn  *pgxpool.Pool             // 队列用来 LISTEN 新任务通知的专用连接池，退出时关闭
-	skills     *agentsvc.SkillService    // Agent 技能库；后台周期清理过期暂存和待删除的版本
-	agent      *agentRuntime             // 画布 Agent 的桥和运行进程；agent.enabled=false 时为 nil
-	runnerStop func()                    // 停止 plugin-runner 子进程的监督并结束进程；非 spawn 模式为 nil
-	assets     *service.AssetService     // 素材服务；后台定期用它清理过期未登记的直传对象
-	loginLogs  *service.LoginLogCleaner  // 登录记录清理器；后台每天清理超过保留天数的记录
-	cliDevices *service.CLIDeviceCleaner // 命令行设备授权清理器；后台每天清理过期的设备码
-	observe    *agentsvc.ObserveService  // Agent 运行观测；后台每天清理超过 30 天的工具参数和结果
-	payment    *service.PaymentService   // 积分充值；后台每 30 秒补单、处理超时订单
+	hub                 *ws.Hub // WebSocket 连接管理，退出时需要显式关闭（Shutdown 不会等已劫持的连接）
+	canvasBus           *ws.CanvasCollaborationBus
+	canvasCollaboration *repository.CanvasCollaborationRepository
+	taskQueue           *queue.Runtime            // 生成任务队列（River）：本实例是否执行任务由 ai.worker.enabled 决定，但入队和后台操作总是可用
+	queueConn           *pgxpool.Pool             // 队列用来 LISTEN 新任务通知的专用连接池，退出时关闭
+	skills              *agentsvc.SkillService    // Agent 技能库；后台周期清理过期暂存和待删除的版本
+	agent               *agentRuntime             // 画布 Agent 的桥和运行进程；agent.enabled=false 时为 nil
+	runnerStop          func()                    // 停止 plugin-runner 子进程的监督并结束进程；非 spawn 模式为 nil
+	assets              *service.AssetService     // 素材服务；后台定期用它清理过期未登记的直传对象
+	loginLogs           *service.LoginLogCleaner  // 登录记录清理器；后台每天清理超过保留天数的记录
+	cliDevices          *service.CLIDeviceCleaner // 命令行设备授权清理器；后台每天清理过期的设备码
+	observe             *agentsvc.ObserveService  // Agent 运行观测；后台每天清理超过 30 天的工具参数和结果
+	payment             *service.PaymentService   // 积分充值；后台每 30 秒补单、处理超时订单
 }
 
 // NewApp 初始化基础设施并手动组装依赖：repository -> service -> handler -> router。
@@ -101,7 +104,11 @@ func NewApp(cfg *config.Config) (*App, error) {
 	idcodec.Init(idKey)
 
 	// 实时推送的连接中心：画布节点级编辑等业务写库后经它推给浏览器（ticket 存储在下面按 Redis 是否开启创建）
-	hub := ws.NewHub()
+	collaborationRepo := repository.NewCanvasCollaborationRepository(db)
+	hub := ws.NewHub(ws.WithAuthorizer(canvasRoomAuthorizer(collaborationRepo.CanJoin)), ws.WithRoomReaders(canvasRoomReaders(collaborationRepo)))
+	canvasBus := ws.NewCanvasCollaborationBus(hub, rdb, canvasRoomAuthorizer(collaborationRepo.CanEditRoom)).
+		WithPresenceUsername(canvasPresenceUsername(userSvc)).
+		WithNoticeAcknowledgement(canvasNoticeAcknowledgement(collaborationRepo))
 
 	// 画布
 	canvasProjectRepo := repository.NewCanvasProjectRepository(db)
@@ -135,12 +142,8 @@ func NewApp(cfg *config.Config) (*App, error) {
 	storageSvc.SetInvalidator(storeRegistry)
 	assetRepo := repository.NewAssetRepository(db)
 	assetSvc := service.NewAssetService(assetRepo, storeRegistry, cfg.Storage) // 同时是 provider.AssetStore 和 provider.AssetSaver
-	assetSvc.SetUploadIntents(repository.NewUploadIntentRepository(db))        // 开启浏览器直传
-	// 画布列表的封面：素材 key 换成稳定的 /files 地址并带 v=thumb 取缩略图（没有处理服务时服务端回退到原图）
-	canvasProjectSvc := service.NewCanvasProjectService(canvasProjectRepo,
-		service.WithCoverURL(func(key string) string { return assetSvc.FileURL(key) + "?v=thumb" }),
-		service.WithCanvasBroadcaster(hub),                             // 节点级编辑写库后推 canvas.patch
-		service.WithCanvasModelOps(service.RegistryModelOps(aiCfgSvc))) // 按模型能力校验 mode，与 Agent 一致
+	assetSvc.SetCanvasReferences(collaborationRepo)
+	assetSvc.SetUploadIntents(repository.NewUploadIntentRepository(db)) // 开启浏览器直传
 	// 图片处理服务：给素材所在存储配置的云厂商缩略图 / 视频封面；素材服务通过它解析 /files?v=thumb|poster
 	processorSvc := service.NewImageProcessorService(repository.NewImageProcessorRepository(db), storageRepo, storeRegistry, service.NewHTTPProcessorFetcher())
 	assetSvc.SetVariantResolver(processorSvc)
@@ -196,16 +199,39 @@ func NewApp(cfg *config.Config) (*App, error) {
 	// 短剧流水线的文本步骤用后台的 Agent 模型（经 LLM 网关直接请求渠道）与账户计价；拆解写画布与角色卡由同一事务提交。
 	skillSvc := agentsvc.NewSkillService(repository.NewAgentSkillRepository(db), storeRegistry, auditRepo, agentsvc.SkillOptions{})
 	dramaRepo := repository.NewDramaRepository(db)
+	dramaPresetRepo := repository.NewDramaPresetRepository(db)
+	// 开拍设置的题材 / 画风改由后台维护（drama_presets 表）；目录在 internal/drama 里做 60 秒缓存，
+	// 后台保存后立刻失效。注入失败（表为空、查询报错）时目录自动回落编译期内置 styles.json。
+	drama.SetCatalogSource(func(ctx context.Context) (drama.Catalog, error) {
+		return service.LoadDramaCatalog(ctx, dramaPresetRepo)
+	})
+	// 预设的后台维护：题材与画风同一套增删改 / 启停 / 排序，写操作进审计；
+	// 画风预览图落默认存储，公开地址走 /api/v1/drama-presets/previews/*（本地直出、私有桶现签名）
+	dramaPresetSvc := service.NewDramaPresetService(service.DramaPresetDeps{
+		Repo: dramaPresetRepo, Stores: storeRegistry, Audit: auditRepo,
+	})
 	dramaCanvasRepo := repository.NewDramaCanvasRepository(db)
+	scriptCanvas := service.NewDramaScriptCanvas(dramaRepo, dramaCanvasRepo, hub)
 	dramaCanvasSvc := service.NewDramaCanvasService(dramaCanvasRepo, hub)
 	// 片段服务也管片场里的故事板：后端写短剧画布上的故事板节点，任务结束后把结果写回
 	dramaSegments := service.NewDramaSegmentService(service.DramaSegmentDeps{Repo: dramaRepo, Tasks: taskSvc, Assets: assetSvc, Broadcaster: hub, Canvas: dramaCanvasRepo})
+	// 画布列表的封面：素材 key 换成稳定的 /files 地址并带 v=thumb 取缩略图（没有处理服务时服务端回退到原图）
+	canvasProjectSvc := service.NewCanvasProjectService(canvasProjectRepo,
+		service.WithCoverURL(func(key string) string { return assetSvc.FileURL(key) + "?v=thumb" }),
+		service.WithSegmentVideos(dramaSegments), service.WithScriptDocuments(scriptCanvas),
+		service.WithCanvasBroadcaster(hub),                             // 节点级编辑写库后推 canvas.patch
+		service.WithCanvasModelOps(service.RegistryModelOps(aiCfgSvc))) // 按模型能力校验 mode，与 Agent 一致
 	// 短剧和环节协议层共用同一个 LLM 网关实例，渠道限流（RPS / 并发）才是对两者合计生效。
 	textGateway := llmgateway.New(llmgateway.Options{IPAllowed: outboundIPPolicy(cfg), Observer: llmlog.Observer{}})
+	var dramaPresets service.DramaPromptPresetRepo
+	if cfg.Drama.PromptPresetsEnabled {
+		dramaPresets = repository.NewDramaPromptPresetRepository(db)
+	}
 	dramaSvc := service.NewDramaService(service.DramaDeps{
+		ScriptCanvas: scriptCanvas, Presets: dramaPresets,
 		Repo: dramaRepo, Settings: dramaRepo, Skills: skillSvc, Registry: aiCfgSvc, Streamer: textGateway, Secrets: aiCfgSvc, Canvas: dramaCanvasSvc, Broadcaster: hub, Credits: settingsSvc,
 		Segments: dramaSegments, CanvasAssets: canvasProjectRepo,
-		Compose: videoframe.New(videoframe.Options{Timeout: 10 * time.Minute}), Assets: assetSvc,
+		Compose: videoframe.New(videoframe.Options{Timeout: 30 * time.Minute}), Assets: assetSvc, // 实际超时由合成任务按成片时长决定
 		// 列表封面：资产画布里第一张生成成功的图，和画布列表一样取缩略图
 		Covers: dramaRepo, CoverURL: func(key string) string { return assetSvc.FileURL(key) + "?v=thumb" },
 	})
@@ -240,9 +266,11 @@ func NewApp(cfg *config.Config) (*App, error) {
 	taskSvc.SetTaskObserver(service.TaskObservers{dramaSegments, marketingSvc})
 	// 产物不依赖浏览器回写：任务落终态时由服务端写进画布节点，命令行与无人值守也看得到。
 	taskSvc.SetCanvasNodeBackfill(service.NewCanvasNodeBackfill(canvasProjectRepo, hub))
+	taskSvc.SetCanvasCollaborationBus(canvasBus)
 	// 分镜表拆分镜：异步任务，提交、worker 执行和推送都在这个服务里；队列晚于它创建，入队器稍后回填到仓储
 	storyboardSvc := service.NewStoryboardService(service.StoryboardDeps{
 		Repo: storyboardRepo, Models: aiCfgSvc, Caller: stepCaller, Credits: settingsSvc, Broadcaster: hub,
+		CanvasBus: canvasBus,
 	})
 
 	// 配置服务反向依赖插件宿主与任务服务，所以组装完后再注入。
@@ -253,6 +281,16 @@ func NewApp(cfg *config.Config) (*App, error) {
 	agentRepo := repository.NewAgentRepository(db)
 	// Agent 技能库：整包存在素材所用的对象存储里（key 前缀 agent-skills/，不会被 /files 公开路由读到：那里只认有素材记录的 key）
 	agentCanvasSvc := agentsvc.NewAgentCanvasService(agentRepo, hub)
+	canvasShares := repository.NewCanvasShareRepository(db)
+	canvasGuard := service.AgentCanvasDeliveryGuard(cfg.Agent)
+	collaborationSvc := service.NewCanvasCollaborationService(collaborationRepo, canvasShares, canvasGuard, cfg.Canvas.CollaborationEnabled).
+		WithRoomBus(canvasBus).WithMediaImports(assetSvc).WithMediaDrafts(assetSvc).WithUsernameDirectory(userRepo)
+	var composeSvc *service.CanvasComposeService
+	if cfg.Canvas.CollaborationEnabled {
+		composer := videoframe.New(videoframe.Options{Timeout: 10 * time.Minute, MaxConcurrent: 2, Protocols: "file"})
+		composeSvc = service.NewCanvasComposeService(collaborationRepo, canvasShares, assetSvc, composer).WithRoomBus(canvasBus)
+	}
+	agentCanvasSvc.SetCanvasCollaboration(canvasBus, collaborationSvc)
 	// Agent 运行观测：工具调用逐条留存、运行摘要、用户反馈、后台只读导出。Harness 版本在创建运行时记下，改了提示词或工具后才能对比效果
 	observeRepo := repository.NewAgentObserveRepository(db)
 	buildSHA := version.GitCommit
@@ -290,7 +328,7 @@ func NewApp(cfg *config.Config) (*App, error) {
 	adminUsage := service.NewAdminUsageService(repository.NewAdminUsageRepository(db))
 	adminLogs := service.NewAuditLogService(auditRepo)
 	management := agentsvc.AdminManagementDeps{Users: adminUsers, Register: settingsSvc, SMTP: smtpSvc, Storages: storageSvc, Processors: processorSvc, Usage: adminUsage, Logs: adminLogs, Operations: adminAuditRepo}
-	adminAssistant := agentsvc.NewAdminAssistantService(agentsvc.AdminAssistantDeps{Management: &management, Models: aiConfigRepo, Writer: aiCfgSvc, Users: userRepo, Channels: aiChannelRepo, Settings: pricingSvc, Audit: adminAuditRepo, History: adminAuditRepo, Plugins: aiPluginRepo, PluginWriter: aiPluginSvc, ChannelWriter: aiChannelSvc, Checker: plugin.NewDraftChecker(runnerClient), Trials: aiCfgSvc, Attempts: adminAuditRepo})
+	adminAssistant := agentsvc.NewAdminAssistantService(agentsvc.AdminAssistantDeps{Management: &management, Models: aiConfigRepo, Writer: aiCfgSvc, Users: userRepo, Channels: aiChannelRepo, Settings: pricingSvc, Audit: adminAuditRepo, History: adminAuditRepo, Plugins: aiPluginRepo, PluginWriter: aiPluginSvc, ChannelWriter: aiChannelSvc, Checker: plugin.NewDraftChecker(runnerClient), Trials: aiCfgSvc, TrialAssets: assetRepo, TrialPreview: aiCfgSvc, Attempts: adminAuditRepo})
 	agentRT, err := newAgentRuntime(cfg, agentDeps{admin: adminAssistant, tasks: taskSvc, assets: assetSvc, assetLinks: assetSvc, frames: newVideoFrames(), frameStore: assetFrameStore{assetSvc}, repo: agentRepo, agent: agentSvc, canvas: agentCanvasSvc, registry: aiCfgSvc, secrets: aiCfgSvc, skills: skillSvc, drama: dramaSvc, segments: dramaSegments, toolCalls: observeRepo, modelRequests: observeRepo, ipAllowed: outboundIPPolicy(cfg), broadcaster: hub})
 	if err != nil {
 		stopRunner(runnerStop)
@@ -307,7 +345,8 @@ func NewApp(cfg *config.Config) (*App, error) {
 
 	// 生成任务队列（River）：任务调度、并发、重试之外的实例心跳与救回都交给它；业务处理仍是 worker。
 	// 入队和后台操作总是可用，是否在本实例执行任务由 ai.worker.enabled 决定（API-only 实例关闭它）。
-	taskQueue, queueConn, err := newTaskQueue(cfg, db, taskSvc, executor, assetSvc, settingsSvc, dramaSvc, stepSvc, marketingSvc, storyboardSvc)
+	canvasCutSvc := service.NewCanvasCutService(canvasProjectRepo, assetSvc, assetRepo, videoframe.New(videoframe.Options{Timeout: 30 * time.Minute}))
+	taskQueue, queueConn, err := newTaskQueue(cfg, db, taskSvc, executor, assetSvc, settingsSvc, dramaSvc, stepSvc, marketingSvc, storyboardSvc, composeSvc, canvasCutSvc)
 	if err != nil {
 		stopRunner(runnerStop)
 		closeRedis(rdb)
@@ -319,6 +358,9 @@ func NewApp(cfg *config.Config) (*App, error) {
 	marketingRepo.SetEnqueuer(taskQueue)  // 营销轮次与写脚本 job 在业务事务里一并提交。
 	storyboardRepo.SetEnqueuer(taskQueue) // 分镜表拆分镜任务与 job 在业务事务里一并提交。
 	dramaRepo.SetEnqueuer(taskQueue)      // 短剧项目、流水线任务与 River job 在业务事务里一并提交。
+	if composeSvc != nil {
+		collaborationSvc.WithCompose(composeSvc.WithEnqueuer(taskQueue))
+	}
 	riverUI, err := taskQueue.UIHandler(riverUIPrefix)
 	if err != nil {
 		queueConn.Close()
@@ -375,26 +417,29 @@ func NewApp(cfg *config.Config) (*App, error) {
 		agentProxy.WithRoleLookup(roleLookup)
 	}
 	engineHTTP := router.New(cfg.Server.Mode, cfg.JWT.Secret, router.Handlers{
-		PricingSettings: handler.NewPricingSettingsHandler(pricingSvc),
-		AgentProxy:      agentProxy,
-		Health:          handler.NewHealthHandler(db, rdb),
-		User:            handler.NewUserHandler(userSvc),
-		Me:              handler.NewMeHandler(meSvc),
-		CanvasProject:   handler.NewCanvasProjectHandler(canvasProjectSvc),
-		Drama:           handler.NewDramaHandler(dramaSvc),
-		DramaShare:      handler.NewDramaShareHandler(service.NewDramaShareService(repository.NewDramaShareRepository(db), assetSvc)),
-		AdminStep:       handler.NewAdminStepHandler(stepSvc),
-		AdminFormatter:  handler.NewAdminFormatterHandler(),
-		Marketing:       handler.NewMarketingHandler(marketingSvc),
-		DramaSegment:    handler.NewDramaSegmentHandler(dramaSegments),
+		PricingSettings:     handler.NewPricingSettingsHandler(pricingSvc),
+		AgentProxy:          agentProxy,
+		Health:              handler.NewHealthHandler(db, rdb),
+		User:                handler.NewUserHandler(userSvc),
+		Me:                  handler.NewMeHandler(meSvc),
+		CanvasProject:       handler.NewCanvasProjectHandler(canvasProjectSvc),
+		Drama:               handler.NewDramaHandler(dramaSvc),
+		CanvasShare:         handler.NewCanvasShareHandler(service.NewCanvasShareService(canvasShares, assetSvc, canvasGuard).WithRoomBus(canvasBus)),
+		CanvasCollaboration: handler.NewCanvasCollaborationHandler(collaborationSvc),
+		DramaShare:          handler.NewDramaShareHandler(service.NewDramaShareService(repository.NewDramaShareRepository(db), assetSvc)),
+		AdminStep:           handler.NewAdminStepHandler(stepSvc),
+		AdminFormatter:      handler.NewAdminFormatterHandler(),
+		Marketing:           handler.NewMarketingHandler(marketingSvc),
+		DramaSegment:        handler.NewDramaSegmentHandler(dramaSegments),
 		CanvasTransfer: handler.NewCanvasTransferHandler(service.NewCanvasTransferService(service.CanvasTransferDeps{
-			Canvases: canvasProjectRepo, Assets: assetSvc,
+			Canvases: canvasProjectRepo, History: collaborationRepo, Assets: assetSvc,
 			Tx: repository.NewCanvasTransferRepository(db), AppVersion: version.Version,
 			Limits: canvasdoc.DefaultLimits(), // 不能留零值：零值上限会拒绝所有导入文件
 			Now:    time.Now,
 		})),
 		CanvasOps:    handler.NewCanvasOpsHandler(canvasProjectSvc),
 		Storyboard:   handler.NewStoryboardHandler(storyboardSvc),
+		CanvasCut:    handler.NewCanvasCutHandler(canvasCutSvc, taskQueue),
 		Conversation: handler.NewConversationHandler(service.NewConversationService(repository.NewConversationRepository(db), taskSvc)),
 		AgentSkill:   agenthandler.NewSkillHandler(skillSvc),
 		CLIDevice:    handler.NewCLIDeviceHandler(cliDeviceSvc),
@@ -444,6 +489,7 @@ func NewApp(cfg *config.Config) (*App, error) {
 		AdminSystem:    newAdminSystemHandler(cfg, db, taskRepo, auditRepo),
 		Showcase:       handler.NewShowcaseHandler(showcaseSvc),
 		Announcement:   handler.NewAnnouncementHandler(announcementSvc),
+		DramaPreset:    handler.NewDramaPresetHandler(dramaPresetSvc),
 		Payment:        pay.user,
 		AdminPayment:   pay.admin,
 		AdminRole:      roleLookup,
@@ -451,21 +497,23 @@ func NewApp(cfg *config.Config) (*App, error) {
 	})
 
 	return &App{
-		fx:         fx.New(pricingRepo, outboundIPPolicy(cfg)),
-		cfg:        cfg,
-		db:         db,
-		rdb:        rdb,
-		hub:        hub,
-		agent:      agentRT,
-		skills:     skillSvc,
-		taskQueue:  taskQueue,
-		queueConn:  queueConn,
-		runnerStop: runnerStop,
-		assets:     assetSvc,
-		loginLogs:  service.NewLoginLogCleaner(userRepo),
-		cliDevices: service.NewCLIDeviceCleaner(cliDeviceRepo, nil),
-		observe:    observeSvc,
-		payment:    pay.svc,
+		fx:                  fx.New(pricingRepo, outboundIPPolicy(cfg)),
+		cfg:                 cfg,
+		db:                  db,
+		rdb:                 rdb,
+		hub:                 hub,
+		canvasBus:           canvasBus,
+		canvasCollaboration: collaborationRepo,
+		agent:               agentRT,
+		skills:              skillSvc,
+		taskQueue:           taskQueue,
+		queueConn:           queueConn,
+		runnerStop:          runnerStop,
+		assets:              assetSvc,
+		loginLogs:           service.NewLoginLogCleaner(userRepo),
+		cliDevices:          service.NewCLIDeviceCleaner(cliDeviceRepo, nil),
+		observe:             observeSvc,
+		payment:             pay.svc,
 		server: &http.Server{
 			Addr:         cfg.Server.Addr(),
 			Handler:      engineHTTP,
@@ -574,6 +622,8 @@ func (p cmdProcess) Kill() error {
 // Run 启动 HTTP 服务，ctx 取消（收到退出信号）后优雅关闭并释放资源。
 func (a *App) Run(ctx context.Context) error {
 	defer a.close()
+	stopCanvasBus := runCanvasBus(a.canvasBus, a.canvasCollaboration)
+	defer stopCanvasBus()
 	// 与现有清理和同步任务共用可取消 ticker 的生命周期，不依赖生成 worker 是否启用。
 	fxCtx, fxCancel := context.WithCancel(context.Background())
 	fxDone := make(chan struct{})
@@ -733,6 +783,13 @@ func (a *App) cleanupUploads(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if err := repository.NewCanvasShareRepository(a.db).SweepStages(ctx, a.assets.DeleteStagedObject); err != nil {
+				logger.Error("回收过期画布交付对象失败", zap.Error(err))
+			}
+			if err := a.canvasCollaboration.SweepMediaDrafts(ctx, a.assets.DeleteStagedObject); err != nil {
+				logger.Error("回收过期画布加工产物失败", zap.Error(err))
+			}
+			a.cleanupCollaborationHistory(ctx)
 			if n, err := a.assets.CleanupUploads(ctx, 200); err != nil {
 				logger.Error("清理过期直传失败", zap.Error(err))
 			} else if n > 0 {
