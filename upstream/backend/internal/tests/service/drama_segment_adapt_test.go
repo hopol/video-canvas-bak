@@ -63,6 +63,23 @@ func TestDramaSegmentAdapt_SavesAdaptation(t *testing.T) {
 	}
 }
 
+// 前端算好的写法和引用信息原样交给转写：H3 据此选全参考六段或文生三字段。
+func TestDramaSegmentAdapt_PassesModeAndRefs(t *testing.T) {
+	ctx := context.Background()
+	s, _, a, v := adaptSetup(t, adaptOrigin)
+	req := &model.AdaptDramaSegmentReq{Format: "h3", Revision: v.Revision, Mode: "reference", Refs: []model.AdaptRefHint{
+		{NodeID: "n_lin", Type: "character", Image: true, Voice: true},
+	}}
+	if _, err := s.Adapt(ctx, 1, uint64(v.ID), req); err != nil {
+		t.Fatal(err)
+	}
+	call := a.Calls[0]
+	want := drama.AdaptAsset{NodeID: "n_lin", Type: "character", Image: true, Voice: true}
+	if call.Mode != "reference" || len(call.Refs) != 1 || call.Refs[0] != want {
+		t.Fatalf("转写输入：%+v", call)
+	}
+}
+
 func TestDramaSegmentAdapt_Errors(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
@@ -188,15 +205,15 @@ func TestDramaSegmentUpdate_EditAdaptation(t *testing.T) {
 func TestDramaServiceAdaptSegment(t *testing.T) {
 	ctx := context.Background()
 	source := "@[林阳](n_lin) 0-5秒：中景，按住石碑。"
-	good := `{"prompt":"integrated_multimodal_description: [Shot 1] @[林阳](n_lin) presses the stele.\n\noverall_soundscape: hum.\n\nnon_diegetic_music: No non-diegetic music."}`
+	good := `{"prompt":"integrated_multimodal_description: [Shot 1] @[林阳](n_lin) presses the stele.\n\noverall_soundscape: hum.\n\nnon_diegetic_music: N/A"}`
 	lostRef := `{"prompt":"integrated_multimodal_description: Lin presses the stele.\n\noverall_soundscape: hum.\n\nnon_diegetic_music: none."}`
-	in := drama.AdaptInput{Source: source, Seconds: 5, Ratio: "9:16"}
+	in := drama.AdaptInput{Source: source, Seconds: 5, Ratio: "9:16", Mode: drama.AdaptModeText}
 
 	t.Run("第一次不合格带反馈重写一次", func(t *testing.T) {
 		r := newDramaMemory()
 		e := &dramaTextStreamer{outputs: []string{lostRef, good}}
 		s, _ := dramaTestService(r, e, nil)
-		out, _, err := s.AdaptSegment(ctx, &r.project, "h3", in)
+		out, _, _, err := s.AdaptSegment(ctx, &r.project, "h3", in)
 		if err != nil || len(e.prompts) != 2 {
 			t.Fatalf("out=%q err=%v calls=%d", out, err, len(e.prompts))
 		}
@@ -210,20 +227,20 @@ func TestDramaServiceAdaptSegment(t *testing.T) {
 	t.Run("两次都不合格", func(t *testing.T) {
 		r := newDramaMemory()
 		s, _ := dramaTestService(r, &dramaTextStreamer{outputs: []string{lostRef, lostRef}}, nil)
-		_, _, err := s.AdaptSegment(ctx, &r.project, "h3", in)
+		_, _, _, err := s.AdaptSegment(ctx, &r.project, "h3", in)
 		segmentCode(t, err, errcode.ErrDramaAdaptFailed.Code)
 	})
 	t.Run("上游失败", func(t *testing.T) {
 		r := newDramaMemory()
 		s, _ := dramaTestService(r, &dramaTextStreamer{failAt: 1}, nil)
-		_, _, err := s.AdaptSegment(ctx, &r.project, "generic", in)
+		_, _, _, err := s.AdaptSegment(ctx, &r.project, "generic", in)
 		segmentCode(t, err, errcode.ErrDramaAdaptFailed.Code)
 	})
 	t.Run("上游返回错误时带出原文", func(t *testing.T) {
 		r := newDramaMemory()
 		up := &llmgateway.UpstreamError{Status: 400, Message: "context length exceeded"}
 		s, _ := dramaTestService(r, &dramaTextStreamer{failAt: 1, failErr: up}, nil)
-		_, _, err := s.AdaptSegment(ctx, &r.project, "generic", in)
+		_, _, _, err := s.AdaptSegment(ctx, &r.project, "generic", in)
 		segmentCode(t, err, errcode.ErrDramaAdaptFailed.Code)
 		if !strings.Contains(err.Error(), "context length exceeded") {
 			t.Fatalf("应带出上游原文：%v", err)
@@ -233,14 +250,14 @@ func TestDramaServiceAdaptSegment(t *testing.T) {
 		r := newDramaMemory()
 		s, registry := dramaTestService(r, &dramaTextStreamer{}, nil)
 		registry.models = nil
-		_, _, err := s.AdaptSegment(ctx, &r.project, "h3", in)
+		_, _, _, err := s.AdaptSegment(ctx, &r.project, "h3", in)
 		segmentCode(t, err, errcode.ErrDramaNoTextModel.Code)
 	})
 	// 扣费在写回转写稿的事务里做（片段服务），这里只算钱、不动账户
 	t.Run("只算费用不动账户", func(t *testing.T) {
 		r := newDramaMemory()
 		s, _ := dramaTestService(r, &dramaTextStreamer{outputs: []string{good}}, nil)
-		if _, _, err := s.AdaptSegment(ctx, &r.project, "h3", in); err != nil {
+		if _, _, _, err := s.AdaptSegment(ctx, &r.project, "h3", in); err != nil {
 			t.Fatal(err)
 		}
 		if r.credit.Balance != 1000 || len(r.ledger) != 0 {
@@ -305,14 +322,14 @@ func TestDramaSegmentAdapt_Charges(t *testing.T) {
 func TestDramaServiceAdaptSegment_Billing(t *testing.T) {
 	ctx := context.Background()
 	source := "@[林阳](n_lin) 0-5秒：中景，按住石碑。"
-	good := `{"prompt":"integrated_multimodal_description: [Shot 1] @[林阳](n_lin) presses the stele.\n\noverall_soundscape: hum.\n\nnon_diegetic_music: No non-diegetic music."}`
+	good := `{"prompt":"integrated_multimodal_description: [Shot 1] @[林阳](n_lin) presses the stele.\n\noverall_soundscape: hum.\n\nnon_diegetic_music: N/A"}`
 	lostRef := `{"prompt":"integrated_multimodal_description: Lin.\n\noverall_soundscape: hum.\n\nnon_diegetic_music: none."}`
-	in := drama.AdaptInput{Source: source, Seconds: 5}
+	in := drama.AdaptInput{Source: source, Seconds: 5, Mode: drama.AdaptModeText}
 	t.Run("按模型定价返回应收积分，只算成功的那次", func(t *testing.T) {
 		r := newDramaMemory()
 		e := &dramaTextStreamer{outputs: []string{lostRef, good}}
 		s, _ := dramaTestService(r, e, nil)
-		_, credits, err := s.AdaptSegment(ctx, &r.project, "h3", in)
+		_, credits, _, err := s.AdaptSegment(ctx, &r.project, "h3", in)
 		// 测试模型按次计费 5 积分；不合格的第一次不收
 		if err != nil || credits != 5 {
 			t.Fatalf("credits=%d err=%v", credits, err)
@@ -323,7 +340,7 @@ func TestDramaServiceAdaptSegment_Billing(t *testing.T) {
 		r.credit.Balance, r.credit.Frozen = 4, 0
 		e := &dramaTextStreamer{outputs: []string{good}}
 		s, _ := dramaTestService(r, e, nil)
-		_, _, err := s.AdaptSegment(ctx, &r.project, "h3", in)
+		_, _, _, err := s.AdaptSegment(ctx, &r.project, "h3", in)
 		segmentCode(t, err, errcode.ErrInsufficientCredits.Code)
 		if e.calls != 0 {
 			t.Fatal("积分不够不应调用模型")
