@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import { ChromePill, ChromeZone } from "@/components/canvas/chrome/chrome";
-import type { CanvasEditorApi } from "@/components/canvas-editor/editor-api";
+import { useCanvasEditorNodes, type CanvasEditorApi } from "@/components/canvas-editor/editor-api";
 import { useCanvasViewShortcuts } from "@/components/canvas-editor/use-canvas-view-shortcuts";
 import { cn } from "@/lib/utils";
 
@@ -16,6 +16,7 @@ import {
 import { CanvasHeader, type CanvasHeaderOptions } from "./canvas-header";
 import { CanvasMenu } from "./canvas-menu";
 import { hasCanvasCapability, useCanvasSession } from "./canvas-session";
+import { DownloadTaskSlot } from "./download-task-slot";
 import { EmptyState } from "./empty-state";
 import {
   CanvasDialogHost,
@@ -40,6 +41,11 @@ export type CanvasWorkbenchProps = {
   taskHistory?: Omit<CanvasTaskHistoryState, "adapter">;
   children?: ReactNode;
 };
+
+function EmptyCanvasState({ editor }: { editor: CanvasEditorApi }) {
+  const empty = useCanvasEditorNodes((nodes) => nodes.length === 0);
+  return empty ? <EmptyState onAdd={editor.addAtCenter} onUpload={editor.uploadAtCenter} /> : null;
+}
 
 export function CanvasWorkbench({
   minimap,
@@ -123,6 +129,7 @@ export function CanvasWorkbench({
           position="top-right"
           className="static ml-auto min-w-0 max-w-full flex-wrap justify-end"
         >
+          <DownloadTaskSlot />
           <CanvasAccountToolbar
             showCredits={canGenerate}
             usageCanvasId={
@@ -139,9 +146,7 @@ export function CanvasWorkbench({
           {utilityActions.length > 0 && <ChromePill>{utilityActions}</ChromePill>}
         </ChromeZone>
       </div>
-      {editor && canEdit && editor.nodes.length === 0 && (
-        <EmptyState onAdd={editor.addAtCenter} onUpload={editor.uploadAtCenter} />
-      )}
+      {editor && canEdit && <EmptyCanvasState editor={editor} />}
       {editor && canEdit && (
         <ChromeZone position="left-center">
           <BottomToolbar
