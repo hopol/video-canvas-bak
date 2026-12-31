@@ -1,5 +1,5 @@
-commit=5aa647796476cbaa5811daac96f902f6cd9ba866
-timestamp=2026-12-26T08:16:26Z
+commit=f33d962a46abb56ff8752b6093f874fe9437aa37
+timestamp=2026-12-31T09:00:20Z
 upstream_url=https://github.com/zaylora/video-canvas
 upstream_branch=master
-source_ref=v0.8.6-9-g5aa64779
+source_ref=v0.8.7

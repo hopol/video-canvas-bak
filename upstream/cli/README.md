@@ -41,6 +41,12 @@ vc skill install --to <技能目录>  # 只装到指定目录（可重复给）
 vc skill path                     # 第一行是随包技能目录；--json 给脚本
 ```
 
+使用技能前，可运行 `vc skill check [画布编号] [--model KEY] [--json]`。它会检查随包技能、媒体工具和登录状态，按需核对画布权限及模型各生成方式的有效参考类型。未指定的项目会标为跳过。检查不会安装技能、修改画布或提交生成。
+
+要在终端查看英文提示，可设置 `VC_LOCALE=en-US`。例如在 macOS 或 Linux 上运行 `VC_LOCALE=en-US vc skill check --json`。检查完成后，脚本应读取 `data.items` 中各项的 `status`。`warn` 或 `fail` 会使 `data.ok` 为 `false`，`skipped` 表示该项未检查。请单独核对画布的写入权限，退出码为 0 只表示检查运行完毕。
+
+For English diagnostics, set `VC_LOCALE=en-US`. A successful exit means the check completed. Inspect `data.items` for each result. A `warn` or `fail` makes `data.ok` false. A `skipped` result leaves that capability unverified.
+
 升级 CLI 之后重新执行 `vc skill install`，它会整个替换旧版本。`skill/` 是随包发布的正文，改它等于改用户拿到的东西；
 `cli-docs.md` 是站点文档，两者分工不同。
 
@@ -154,7 +160,9 @@ vc canvas resume <code> --run <操作编号> --json
 - 持续监听输出当前节点运行的 `generation-progress`，包括节点 ID、运行版本和百分比。任务终态以 `change` 或 `snapshot` 中的确认状态为准。
 - `canvas presence` 采样其他在线成员，按账号合并网页与终端。加 `--follow` 才会输出指定队友共享的选中节点和视角。跟随不可用时，终端输出空视角。CLI 心跳和跟随输出均不修改画布。
 - `canvas node list/get/move` 用于定位与移动节点。`canvas edge add/rm` 和 `canvas group add/set/rm` 用于连线及分组。写入使用读取结果的 `--epoch` 和 `--revision`。
-- `canvas node refs <画布> <节点>` 分别显示入边和手选参考。用 `--input <JSON文件> --epoch E --revision N` 替换手选参考。格式为 `{"images":[{"assetId":"123"}]}`，也支持 `videos`、`audios`。`canvas node duplicate` 复制文本和媒体节点的输入配置与入边。`canvas node arrange <画布> <节点...> --mode row|column|grid` 整理所选节点。复制和布局都要求观察版本及代数。
+- 个人画布用 `node move` 移动或更换所属分组，`--group none` 移出分组。用 `node arrange` 排列 2 到 30 个普通节点。用 `canvas group add <画布编号> --label 名称` 创建分组，服务端自动分配编号。用 `canvas group set <画布编号> <分组编号>` 配合 `--label` 或 `--at` 改名或移动。组框随成员自动调整，解组请在网页中操作。操作前须在终端确认。协作写入仍须指定 `--epoch` 和 `--revision`。
+
+- 协作画布的 `canvas node refs <画布> <节点>` 分别显示入边和手选参考。用 `--input <JSON文件> --epoch E --revision N` 替换手选参考。格式为 `{"images":[{"assetId":"123"}]}`，也支持 `videos`、`audios`。`canvas node duplicate` 复制文本和媒体节点的输入配置与入边。`canvas node arrange <画布> <节点...> --mode row|column|grid` 整理所选节点。复制和布局都要求观察版本及代数。
 - `canvas character|director|storyboard get/set` 可读写单个结构化节点。`set` 需要 JSON 文件和 `get` 返回的确认版本。`canvas output list/select` 可查看并选择节点候选。
 - `canvas storyboard shot list/add/set/move/rm` 按镜头 ID 操作。写入须带 `list` 返回的 `--epoch E --revision N`，编辑用 `--input <JSON文件>`，排序用 `--index <镜号>`，删除需要终端确认。不同镜头或同镜头的不同字段可以并行提交。同字段被修改、目标已删除或重排基准已改变时，CLI 返回冲突，需要重读。
 - `canvas storyboard split --script-file <文件> --mode append|replace --max-credits N` 提交拆分镜，覆盖需要终端确认。用 `canvas storyboard status/wait <画布> <任务>` 对账。请求结果不确定时沿用原参数和幂等键。

@@ -31,7 +31,12 @@
 | `doctor` | `--json` | 只读检查本机工具与站点健康。执行完成退出 0，检查结果看 `data.ok` 和逐项的 `ok / warn / fail` |
 | `version`       | `--json`                                              | 也可写 `--version` / `-v`；版本只读 `package.json`                             |
 | `skill path`    | `--json`                                              | 打印随包技能目录                                                               |
+| `skill check` | `[画布编号] [--model KEY] [--json]` | 只读预检随包技能、ffmpeg、ffprobe、登录、画布权限和模型参考类型 |
 | `skill install` | `--to <技能目录>`（可重复）`--json`                   | 装进终端助手：默认 `~/.claude/skills`，已有 `~/.codex`、`~/.agents` 的也装     |
+
+`skill check` 完成时退出码为 0。脚本应检查 `data.items` 的分项结果，`skipped` 表示未查，`warn` 或 `fail` 会使 `data.ok` 为 false。缺少可选媒体工具不影响其他操作。画布权限查询共用 5 秒超时，协作使用元数据，个人使用只读模式预览，共享只检查访问权。站点不支持或无法确认时不读取完整画布。旧短剧可能无法预检。
+
+`canvas.canWriteBack` 仅指是否具备向指定节点回填生成结果的画布权限，操作需同时传入 `--canvas` 和 `--node`，最终由服务端验证。临时任务省略两者。`canvas.compose` 独立判断。模型的 `refs` 列出已开启的参考类型，`refsByOp` 按生成方式进一步过滤。
 
 `login` 的轮询：服务端给 `slow_down` 时自动加间隔（限频，不是故障）；网络错误与 5xx 退避重试到设备码过期，4xx 不重试；
 `denied` / `expired` / `consumed` / 超时都是退出码 1。授权页默认由 API 地址推出，API 与网页不同域时用 `--web`（或 `VC_WEB_URL`）。
@@ -154,7 +159,9 @@ generate <image|video|audio|text> --model <模型key>
 
 `vc asset download <素材ID> [--canvas <画布>] -o <文件>` 下载有权访问的媒体。画布素材须指定画布编号，输出路径须为新文件。
 
-`canvas node refs <画布> <节点>` 查看连线和手选参考。替换手选参考时提供 `--input`、`--epoch`、`--revision`，输入如 `{"images":[{"assetId":"123"}]}`。`canvas node duplicate` 复制文本和媒体节点的配置与入边。`canvas node arrange <画布> <节点...> --mode row|column|grid` 整理所选节点。两者都需要观察版本与代数。
+个人画布用 `node move` 移动或更换所属分组，`--group none` 移出分组。用 `node arrange` 排列 2 到 30 个普通节点。用 `canvas group add <画布编号> --label 名称` 创建分组，服务端自动分配编号。用 `canvas group set <画布编号> <分组编号>` 配合 `--label` 或 `--at` 改名或移动。组框随成员自动调整，解组请在网页中操作。操作前须在终端确认。协作写入仍须指定 `--epoch` 和 `--revision`。
+
+协作画布的 `canvas node refs <画布> <节点>` 查看连线和手选参考。替换手选参考时提供 `--input`、`--epoch`、`--revision`，输入如 `{"images":[{"assetId":"123"}]}`。`canvas node duplicate` 复制文本和媒体节点的配置与入边。`canvas node arrange <画布> <节点...> --mode row|column|grid` 整理所选节点。两者都需要观察版本与代数。
 
 `canvas media inspect <画布> <节点>` 按画布当前版本选择已确认的素材，显式取消选择时停止。也可直接用 `canvas media inspect --asset ID [--canvas <画布>]` 跳过画布详情读取。节点模式沿用已有详情接口，旧短剧画布可能在服务端同步文稿。两种模式都需要下载授权，最多临时下载 200 MiB，本机 ffprobe 限时 30 秒，结束后删除临时文件。
 
